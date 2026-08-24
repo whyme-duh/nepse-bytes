@@ -1,0 +1,26 @@
+# Virtual Environment
+env/
+venv/
+.venv/
+
+# Environment & Secrets
+.env
+*.env
+
+# Python & Caching
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Database
+*.sqlite3
+postgres_data/
+
+# Celery & Beat
+celerybeat-schedule
+celerybeat.pid
+
+# IDEs & OS
+.vscode/
+.idea/
+.DS_Store
