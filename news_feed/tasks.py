@@ -1,25 +1,38 @@
 import json
 import logging
 import os
-from celery import shared_task
-from newspaper import Article, build
-from google import genai
-from google.genai import types  # Required for the new config typing
-from nepse_bytes import settings
-from .models import NewsArticle
-import requests
+import re
+from datetime import timedelta
+from difflib import SequenceMatcher
+from urllib.parse import urljoin
+
 from bs4 import BeautifulSoup
+from celery import shared_task
+from django.utils import timezone
+from google import genai
+from google.genai import types
+from newspaper import Article
+import requests
+
+from .models import NewsArticle
 
 logger = logging.getLogger(__name__)
 
-# Configure your Gemini API Key
+# Initialize official Google GenAI Client
 client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 
 HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    'User-Agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    )
 }
 
-# Use root categories or news feed URLs, NOT specific article pages
+# Fuzzy matching thresholds & time window
+LOOKBACK_HOURS = 36
+SIMILARITY_RATIO_THRESHOLD = 0.68
+TOKEN_OVERLAP_THRESHOLD = 0.55
+
 TARGET_SOURCES = [
     {
         "name": "ShareSansar",
@@ -27,109 +40,255 @@ TARGET_SOURCES = [
         "link_pattern": "sharesansar.com/newsdetail/",
     },
     {
+        "name": "MeroLagani",
+        "url": "https://merolagani.com/NewsList.aspx",
+        "link_pattern": "NewsDetail.aspx?newsId=",
+    },
+    {
         "name": "Bizmandu",
         "url": "https://bizmandu.com/content/category/news.html",
         "link_pattern": "bizmandu.com/content/",
     },
+    {
+        "name": "Clickmandu",
+        "url": "https://clickmandu.com/category/money-market",
+        "link_pattern": "clickmandu.com/",
+    },
+    {
+        "name": "ArthaKendra",
+        "url": "https://arthakendra.com/category/stock-market",
+        "link_pattern": "arthakendra.com/news/",
+    },
+    {
+        "name": "Ratopati Economy",
+        "url": "https://www.ratopati.com/economy",
+        "link_pattern": "ratopati.com/story/",
+    },
+    {
+        "name": "OnlineKhabar Business",
+        "url": "https://www.onlinekhabar.com/content/business",
+        "link_pattern": "onlinekhabar.com/202",
+    },
 ]
 
 
+def clean_text_tokens(text: str) -> set[str]:
+    """Cleans punctuation, lowercases, and returns a set of meaningful tokens."""
+    if not text:
+        return set()
+    cleaned = re.sub(r'[^\w\s]', ' ', text.lower())
+    tokens = {word for word in cleaned.split() if len(word) > 1}
+    return tokens
 
-def extract_article_links(source_info, max_links=5):
-    """Fetches the category page and extracts fresh article links matching the site's URL pattern."""
+
+def calculate_token_overlap(tokens_a: set[str], tokens_b: set[str]) -> float:
+    """Calculates Jaccard Index (token intersection over union) between two token sets."""
+    if not tokens_a or not tokens_b:
+        return 0.0
+    intersection = tokens_a.intersection(tokens_b)
+    union = tokens_a.union(tokens_b)
+    return len(intersection) / len(union)
+
+
+def find_existing_duplicate_story(new_title: str) -> tuple[NewsArticle | None, float]:
+    """
+    Scans articles published in the last LOOKBACK_HOURS to detect if a story
+    covering the same event has already been published.
+    """
+    if not new_title:
+        return None, 0.0
+
+    time_threshold = timezone.now() - timedelta(hours=LOOKBACK_HOURS)
+    
+    # Query only recent articles and only the fields needed to minimize DB footprint
+    recent_articles = NewsArticle.objects.filter(
+        published_date__gte=time_threshold
+    ).only('id', 'headline', 'related_sources')
+
+    new_tokens = clean_text_tokens(new_title)
+    new_title_clean = " ".join(new_tokens)
+
+    for article in recent_articles:
+        existing_tokens = clean_text_tokens(article.headline)
+        existing_title_clean = " ".join(existing_tokens)
+
+        # 1. Token Overlap (Jaccard similarity)
+        token_score = calculate_token_overlap(new_tokens, existing_tokens)
+
+        # 2. Sequence similarity (Ratcliff-Obershelp)
+        seq_score = SequenceMatcher(
+            None,
+            new_title_clean,
+            existing_title_clean
+        ).ratio()
+
+        # Weighted hybrid score (60% token overlap + 40% substring sequence)
+        composite_score = (token_score * 0.6) + (seq_score * 0.4)
+
+        if (
+            composite_score >= SIMILARITY_RATIO_THRESHOLD 
+            or token_score >= TOKEN_OVERLAP_THRESHOLD
+        ):
+            return article, composite_score
+
+    return None, 0.0
+
+
+def extract_target_urls(source_info: dict, max_links: int = 5) -> list[str]:
+    """Extracts and normalizes absolute URLs across all portal structures."""
     urls = []
+    pattern = source_info.get("link_pattern", "").lower()
+    target_url = source_info.get("url")
+
     try:
-        response = requests.get(source_info["url"], headers=HEADERS, timeout=10)
+        response = requests.get(target_url, headers=HEADERS, timeout=12)
         if response.status_code == 200:
-            soup = BeautifulSoup(response.text, 'html.parser')
-            for a_tag in soup.find_all('a', href=True):
-                href = a_tag['href']
-                if source_info["link_pattern"] in href:
-                    # Clean relative vs absolute URLs
-                    if not href.startswith("http"):
-                        href = "https://" + href.lstrip("/")
-                    if href not in urls:
-                        urls.append(href)
+            soup = BeautifulSoup(response.text, "html.parser")
+            for a_tag in soup.find_all("a", href=True):
+                href = a_tag["href"].strip()
+                # Resolve relative paths like /content/... or NewsDetail.aspx...
+                full_url = urljoin(target_url, href)
+
+                # Check pattern match against the absolute URL (case-insensitive)
+                if pattern in full_url.lower():
+                    if full_url not in urls and full_url != target_url:
+                        urls.append(full_url)
+
                 if len(urls) >= max_links:
                     break
     except Exception as e:
-        logger.error(f"Error fetching source {source_info['name']}: {str(e)}")
+        logger.error(f"Failed extracting links from {source_info['name']}: {str(e)}")
+
     return urls
 
-@shared_task(
-    bind=True,
-    autoretry_for=(Exception,),
-    retry_backoff=True,
-    retur_kwargs={'max_retries':3},
-    retry_jitter=True
-)
+
+def extract_article_content(article_url: str) -> tuple[str, str]:
+    """
+    Extracts title and body text reliably.
+    Uses newspaper3k with an automatic BeautifulSoup fallback for Devanagari/Nepali sites.
+    """
+    title = ""
+    text = ""
+
+    # Attempt 1: newspaper3k
+    try:
+        art = Article(article_url, headers=HEADERS)
+        art.download()
+        art.parse()
+        title = art.title.strip() if art.title else ""
+        text = art.text.strip() if art.text else ""
+    except Exception as e:
+        logger.warning(f"newspaper3k failed on {article_url}: {str(e)}")
+
+    # Attempt 2: BeautifulSoup Fallback (Crucial for Bizmandu, MeroLagani, Ratopati)
+    if len(text) < 100:
+        try:
+            resp = requests.get(article_url, headers=HEADERS, timeout=10)
+            if resp.status_code == 200:
+                soup = BeautifulSoup(resp.text, "html.parser")
+
+                # Extract headline if newspaper failed
+                if not title:
+                    h1 = soup.find("h1")
+                    if h1:
+                        title = h1.get_text().strip()
+
+                # Remove noise tags
+                for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+                    tag.decompose()
+
+                # Extract all paragraph text
+                paragraphs = soup.find_all("p")
+                extracted_paras = [p.get_text().strip() for p in paragraphs if len(p.get_text().strip()) > 30]
+                text = " ".join(extracted_paras)
+        except Exception as e:
+            logger.error(f"BS4 fallback failed on {article_url}: {str(e)}")
+
+    return title, text
+
+
+@shared_task(bind=True)
 def fetch_and_summarize_news(self):
-    """Fetches and summarizes the news articles given in the TARGET_SOURCES list."""
-    new_articles_processed = 0
+    new_articles_saved = 0
+    duplicates_merged = 0
 
     for source in TARGET_SOURCES:
-        logger.info(f"Scanning {source['name']} for new articles...")
-        
-        # 'build' extracts all article links from a homepage or category page
-        article_urls = extract_article_links(source, max_links=5)
-        
-        # Limit to the top 5 most recent links per site to prevent overloading
+        logger.info(f"Scanning {source['name']} ({source['url']})...")
+        article_urls = extract_target_urls(source, max_links=5)
+        logger.info(f"Found {len(article_urls)} potential link(s) for {source['name']}")
+
         for article_url in article_urls:
-            
             if NewsArticle.objects.filter(original_url=article_url).exists():
-                continue  
+                continue
 
             try:
-                # UNIVERSAL SCRAPING
-                article = Article(article_url)
-                article.download()
-                article.parse()
-                raw_text = article.text
+                # Use robust extractor
+                title, raw_text = extract_article_content(article_url)
 
-                # Skip if the article is too short
-                if len(raw_text) < 200:
+                if len(raw_text) < 100 or not title:
+                    logger.warning(f"Skipping {article_url} (insufficient content: {len(raw_text)} chars)")
                     continue
 
-                # AI SUMMARIZATION (JSON Mode)
+                # Cross-source deduplication
+                existing_article, match_score = find_existing_duplicate_story(title)
+                if existing_article:
+                    logger.info(f"Duplicate merged ({match_score:.2f}): '{title}' -> #{existing_article.id}")
+                    if existing_article.related_sources is None:
+                        existing_article.related_sources = []
+                    
+                    if not any(s.get("url") == article_url for s in existing_article.related_sources):
+                        existing_article.related_sources.append({
+                            "publisher": source["name"],
+                            "url": article_url
+                        })
+                        existing_article.save(update_fields=["related_sources"])
+                        duplicates_merged += 1
+                    continue
+
+                # AI Summarization (Gemini handles Nepali text natively into English DevBytes cards)
                 prompt = f"""
-                You are an expert financial analyst in Nepal. Read this article and extract the data as a strict JSON object.
-                Article text: {raw_text[:3000]} 
-                
-                The JSON must have exactly these keys:
-                - "summary_60_words": A professional summary in exactly 50-60 words.
-                - "category": Choose exactly one from [NEPSE, BANKING, MACRO, BUSINESS, GLOBAL].
-                - "key_takeaway": A single 10-word sentence highlighting the most important number or fact.
-                - "impact_level": Choose exactly one from [HIGH, MEDIUM, LOW].
+                You are an expert financial analyst in Nepal. The following article is from a Nepali financial portal.
+                Translate and summarize it into a concise, professional English financial news card.
+
+                Article Headline: {title}
+                Article Body: {raw_text[:3000]}
+
+                Return strict JSON:
+                {{
+                  "summary_60_words": "Exact 50-60 word English summary explaining what happened and why it matters.",
+                  "category": "Choose one: NEPSE | BANKING | MACRO | BUSINESS | GLOBAL",
+                  "key_takeaway": "Single 10-word punchy stat, percentage, or takeaway in English.",
+                  "impact_level": "Choose one: HIGH | MEDIUM | LOW"
+                }}
                 """
-                
-                # Force Gemini to return JSON using the new SDK syntax
+
                 response = client.models.generate_content(
                     model="gemini-3.6-flash",
                     contents=prompt,
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
+                        temperature=0.2,
                         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
                     )
                 )
-                
-                # Parse the JSON returned by Gemini
+
                 ai_data = json.loads(response.text)
 
-                # SAVE TO POSTGRESQL
                 NewsArticle.objects.create(
                     original_url=article_url,
-                    publisher_name=source['name'],
-                    headline=article.title,
-                    article_summary=ai_data['summary_60_words'],
-                    category=ai_data['category'],
-                    key_takeaway=ai_data['key_takeaway'],
-                    impact_level=ai_data['impact_level']
+                    publisher_name=source["name"],
+                    headline=title,
+                    article_summary=ai_data["summary_60_words"],
+                    category=ai_data["category"],
+                    key_takeaway=ai_data["key_takeaway"],
+                    impact_level=ai_data["impact_level"],
+                    related_sources=[]
                 )
-                new_articles_processed += 1
-                logger.info(f"Successfully added: {article.title}")
+                new_articles_saved += 1
+                logger.info(f"Successfully saved story from {source['name']}: '{title}'")
 
             except Exception as e:
-                logger.error(f"Failed to process {article_url}: {str(e)}")
-                continue 
+                logger.error(f"Error processing {article_url}: {str(e)}")
+                continue
 
-    return f"Task Complete: Processed {new_articles_processed} new articles."
+    return f"Pipeline complete: {new_articles_saved} saved, {duplicates_merged} merged."

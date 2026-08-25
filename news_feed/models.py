@@ -23,6 +23,7 @@ class NewsArticle(models.Model):
     key_takeaway = models.CharField(max_length=200)
     impact_level = models.CharField(max_length=10, choices=IMPACT_CHOICES)
     published_date = models.DateTimeField(auto_now_add=True)
+    related_sources = models.JSONField(null=True, blank=True)
 
     class Meta:
         ordering = ['-published_date']
