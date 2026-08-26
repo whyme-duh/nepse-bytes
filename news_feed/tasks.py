@@ -2,10 +2,9 @@ import json
 import logging
 import os
 import re
-from datetime import timedelta
+from datetime import date, timedelta
 from difflib import SequenceMatcher
 from urllib.parse import urljoin
-
 from bs4 import BeautifulSoup
 from celery import shared_task
 from django.utils import timezone
@@ -13,8 +12,9 @@ from google import genai
 from google.genai import types
 from newspaper import Article
 import requests
-
+from django.core.cache import cache
 from .models import NewsArticle
+from google.genai.errors import APIError
 
 logger = logging.getLogger(__name__)
 
@@ -33,44 +33,80 @@ LOOKBACK_HOURS = 36
 SIMILARITY_RATIO_THRESHOLD = 0.68
 TOKEN_OVERLAP_THRESHOLD = 0.55
 
+# Daily Gemini Request Limits
+DAILY_FREE_LIMIT=1400  #actual is 1500
+CIRCUIT_BREAKER_KEY="gemini_circuit_breaker_active"
+
 TARGET_SOURCES = [
     {
         "name": "ShareSansar",
         "url": "https://www.sharesansar.com/category/latest",
-        "link_pattern": "sharesansar.com/newsdetail/",
+        # Matches: sharesansar.com/newsdetail/some-headline-slug-or-id
+        "regex": r"sharesansar\.com/newsdetail/[\w\-]+",
     },
     {
         "name": "MeroLagani",
         "url": "https://merolagani.com/NewsList.aspx",
-        "link_pattern": "NewsDetail.aspx?newsId=",
+        # Matches: NewsDetail.aspx?newsID=130135
+        "regex": r"newsdetail\.aspx\?newsid=\d+",
     },
     {
         "name": "Bizmandu",
         "url": "https://bizmandu.com/content/category/news.html",
-        "link_pattern": "bizmandu.com/content/",
+        # Matches: bizmandu.com/content/20260826124053.html (article date-stamps)
+        "regex": r"bizmandu\.com/content/\d{10,}\.html",
     },
     {
         "name": "Clickmandu",
         "url": "https://clickmandu.com/category/money-market",
-        "link_pattern": "clickmandu.com/",
+        # Matches: clickmandu.com/2026/08/... or clickmandu.com/slug-title/
+        "regex": r"clickmandu\.com/(?:20\d\d/\d\d/|[\w\-]+-\d+/)",
     },
     {
         "name": "ArthaKendra",
-        "url": "https://arthakendra.com/category/stock-market",
-        "link_pattern": "arthakendra.com/news/",
+        "url": "https://arthakendra.com/category/share-bazar",
+        # Matches: arthakendra.com/news/5211
+        "regex": r"arthakendra\.com/news/\d+",
     },
     {
         "name": "Ratopati Economy",
         "url": "https://www.ratopati.com/economy",
-        "link_pattern": "ratopati.com/story/",
+        # Matches: ratopati.com/story/587433
+        "regex": r"ratopati\.com/story/\d+",
     },
     {
         "name": "OnlineKhabar Business",
         "url": "https://www.onlinekhabar.com/content/business",
-        "link_pattern": "onlinekhabar.com/202",
+        # Matches: onlinekhabar.com/2026/08/12345
+        "regex": r"onlinekhabar\.com/20\d\d/\d\d/\d+",
     },
 ]
 
+
+def is_circuit_breaker_tripped() -> bool:
+    """Chceks if the Gemini API has hit the limit or not"""
+    return bool(cache.get(CIRCUIT_BREAKER_KEY))
+
+def record_gemini_call():
+    """Tracks daily requests count in Redis with auto-expiry at end of day"""
+    today= date.today().isoformat()
+    daily_key= f"gemini_daily_calls_{today}"
+
+    # increament counter, creates key if it does not exist
+    try:
+        count=cache.incr(daily_key)
+    except ValueError:
+        cache.set(daily_key, 1, timeout=86400)
+        count=1
+
+    if count>= DAILY_FREE_LIMIT:
+        logger.warning(f"Daily Gemini API hit reached {count}/DAILY_FREE_LIMIT")
+        cache.set(CIRCUIT_BREAKER_KEY, "DAILY_LIMIT_EXCEEDED", timeout=60*60*6)
+
+def trip_circuit_breaker(reason="429_QUOTA_EXHAUSTED", pause_seconds=3600):
+    """Activate the pause lock in Redis to stop all Celery works like LLM calls"""
+    logger.error(f"Stopping Celery: {reason} and pausing for {pause_seconds}s")
+    cache.set(CIRCUIT_BREAKER_KEY, reason, timeout=pause_seconds)
 
 def clean_text_tokens(text: str) -> set[str]:
     """Cleans punctuation, lowercases, and returns a set of meaningful tokens."""
@@ -79,7 +115,6 @@ def clean_text_tokens(text: str) -> set[str]:
     cleaned = re.sub(r'[^\w\s]', ' ', text.lower())
     tokens = {word for word in cleaned.split() if len(word) > 1}
     return tokens
-
 
 def calculate_token_overlap(tokens_a: set[str], tokens_b: set[str]) -> float:
     """Calculates Jaccard Index (token intersection over union) between two token sets."""
@@ -137,7 +172,7 @@ def find_existing_duplicate_story(new_title: str) -> tuple[NewsArticle | None, f
 def extract_target_urls(source_info: dict, max_links: int = 5) -> list[str]:
     """Extracts and normalizes absolute URLs across all portal structures."""
     urls = []
-    pattern = source_info.get("link_pattern", "").lower()
+    pattern = source_info.get("regex", "")
     target_url = source_info.get("url")
 
     try:
@@ -149,11 +184,10 @@ def extract_target_urls(source_info: dict, max_links: int = 5) -> list[str]:
                 # Resolve relative paths like /content/... or NewsDetail.aspx...
                 full_url = urljoin(target_url, href)
 
-                # Check pattern match against the absolute URL (case-insensitive)
-                if pattern in full_url.lower():
+                # match against the regex rule
+                if re.search(pattern, full_url, re.IGNORECASE):
                     if full_url not in urls and full_url != target_url:
                         urls.append(full_url)
-
                 if len(urls) >= max_links:
                     break
     except Exception as e:
@@ -170,7 +204,7 @@ def extract_article_content(article_url: str) -> tuple[str, str]:
     title = ""
     text = ""
 
-    # Attempt 1: newspaper3k
+    # for the first attempt, we use newspaper3k
     try:
         art = Article(article_url, headers=HEADERS)
         art.download()
@@ -180,7 +214,7 @@ def extract_article_content(article_url: str) -> tuple[str, str]:
     except Exception as e:
         logger.warning(f"newspaper3k failed on {article_url}: {str(e)}")
 
-    # Attempt 2: BeautifulSoup Fallback (Crucial for Bizmandu, MeroLagani, Ratopati)
+    # If newspaper 3k does not work, we have BeautifulSoup Fallback (Crucial for Bizmandu, MeroLagani, Ratopati)
     if len(text) < 100:
         try:
             resp = requests.get(article_url, headers=HEADERS, timeout=10)
@@ -209,6 +243,16 @@ def extract_article_content(article_url: str) -> tuple[str, str]:
 
 @shared_task(bind=True)
 def fetch_and_summarize_news(self):
+    """Fetches article content from the TARGET_SOURCES
+    and summarizes using Gemini
+    """
+
+    # early exit if the quota/limit reached
+    if is_circuit_breaker_tripped():
+        reason=cache.get(CIRCUIT_BREAKER_KEY)
+        logger.warning(f"Celery task aborted early: Gemini circuit breaker is on: {reason}")
+        return "Task skipped: Gemini API limit reached!"
+
     new_articles_saved = 0
     duplicates_merged = 0
 
@@ -218,11 +262,14 @@ def fetch_and_summarize_news(self):
         logger.info(f"Found {len(article_urls)} potential link(s) for {source['name']}")
 
         for article_url in article_urls:
+            # check breaker befor each article
+            if is_circuit_breaker_tripped():
+                logger.warning("Quota reached. Aborting tasks!")
+
             if NewsArticle.objects.filter(original_url=article_url).exists():
                 continue
 
             try:
-                # Use robust extractor
                 title, raw_text = extract_article_content(article_url)
 
                 if len(raw_text) < 100 or not title:
@@ -261,7 +308,7 @@ def fetch_and_summarize_news(self):
                   "impact_level": "Choose one: HIGH | MEDIUM | LOW"
                 }}
                 """
-
+                record_gemini_call()
                 response = client.models.generate_content(
                     model="gemini-3.6-flash",
                     contents=prompt,
@@ -286,6 +333,13 @@ def fetch_and_summarize_news(self):
                 )
                 new_articles_saved += 1
                 logger.info(f"Successfully saved story from {source['name']}: '{title}'")
+
+            except APIError as e:
+                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                    trip_circuit_breaker(reason="429_RESOURCE_EXHAUSTED", pause_seconds=3600)
+                    break
+                logger.error(f"Gemini API error on {article_url}: {str(e)}")
+                continue
 
             except Exception as e:
                 logger.error(f"Error processing {article_url}: {str(e)}")

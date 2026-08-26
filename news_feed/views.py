@@ -15,7 +15,7 @@ class StandardResultsPagination(PageNumberPagination):
 class NewsFeedListView(generics.ListAPIView):
     serializer_class = NewsArticleSerializer
     pagination_class = StandardResultsPagination
-    renderer_classes = [JSONRenderer]
+    # renderer_classes = [JSONRenderer]
     parser_classes = [JSONParser]
 
     # this is for the documentation of API
