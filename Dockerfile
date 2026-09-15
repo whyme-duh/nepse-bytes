@@ -19,6 +19,8 @@ COPY requirements.txt /app/
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
+RUN pip install gunicorn whitenoise
+
 # Copy the rest of the Django project files
 COPY . /app/
 
@@ -26,4 +28,4 @@ COPY . /app/
 EXPOSE 8000
 
 # Default command (overridden by docker-compose for workers/beat)
-CMD ["python", "manage.py", "runserver", "0.0.0.0:8000"]
+CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "3", "nepse_bytes.wsgi:application"]

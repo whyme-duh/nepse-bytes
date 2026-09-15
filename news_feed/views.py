@@ -17,12 +17,13 @@ class StandardResultsPagination(PageNumberPagination):
 
 class FeaturedNepseByteView(APIView):
     """
-    Retrieves the most important daily articles to feature in the Hero section.
+    Retrieves ALL of today's HIGH impact articles to feature in the Hero section,
+    allowing the list to accumulate throughout the day.
     """
     
     @extend_schema(
         summary="Retrieve daily featured bytes",
-        description="Returns today's top HIGH impact articles (up to 5). Pass category='ALL' or leave empty for all categories.",
+        description="Returns ALL of today's HIGH impact articles. Pass category='ALL' or leave empty for all categories.",
         parameters=[
             OpenApiParameter(
                 name='category', 
@@ -37,30 +38,32 @@ class FeaturedNepseByteView(APIView):
     def get(self, request, *args, **kwargs):
         category = request.query_params.get('category', None)
         
-        # 1. Get today's date using Django's timezone
+        # 1. Get today's date
         today = timezone.localtime().date()
-        
-        # 2. Base query: Filter strictly by today's date
-        # Assuming published_date is a DateTimeField. If it's a DateField, use published_date=today
         daily_queryset = NewsArticle.objects.filter(published_date__date=today)
         
         if category and category.upper() != 'ALL':
             daily_queryset = daily_queryset.filter(category=category.upper())
             
-        # 3. Try to get today's HIGH impact news
-        featured_articles = daily_queryset.filter(impact_level='HIGH').order_by('-published_date')[:5]
+        # 2. Accumulator: Grab ALL of today's HIGH impact news (Removed the [:5] limit)
+        featured_articles = list(
+            daily_queryset.filter(impact_level='HIGH').order_by('-published_date')
+        )
 
-        # 4. Fallback 1: If no HIGH impact news today, show ANY news from today
-        if not featured_articles.exists():
-            featured_articles = daily_queryset.order_by('-published_date')[:5]
+        # 3. Fallback 1: If there is no HIGH impact news yet today, 
+        # show up to 5 regular articles from today just so the UI isn't completely empty.
+        if not featured_articles:
+            featured_articles = list(
+                daily_queryset.order_by('-published_date')[:5]
+            )
 
-        # 5. Fallback 2: If the day just started and there is absolutely zero news today, 
-        # grab the most recent HIGH impact news from previous days so the UI isn't empty.
-        if not featured_articles.exists():
-            fallback_qs = NewsArticle.objects.filter(impact='HIGH').order_by('-published_date')
+        # 4. Ultimate Fallback: If the day just started (e.g., 6:00 AM) and there is 
+        # absolutely zero news today, grab a few past HIGH impact articles.
+        if not featured_articles:
+            fallback_qs = NewsArticle.objects.filter(impact_level='HIGH').order_by('-published_date')
             if category and category.upper() != 'ALL':
                 fallback_qs = fallback_qs.filter(category=category.upper())
-            featured_articles = fallback_qs[:3]
+            featured_articles = list(fallback_qs[:5])
 
         serializer = NewsArticleSerializer(featured_articles, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
@@ -100,10 +103,10 @@ class NewsFeedListView(generics.ListAPIView):
     def get_queryset(self):
         self.queryset = NewsArticle.objects.all().order_by('-published_date')
         category = self.request.query_params.get('category', None)
-        impact = self.request.query_params.get('impact', None)
+        impact = self.request.query_params.get('impact_level', None)
         if category:
             self.queryset = self.queryset.filter(category=category.upper())
         if impact:
-            self.queryset = self.queryset.filter(impact=impact.upper())
+            self.queryset = self.queryset.filter(impact_level=impact.upper())
 
         return self.queryset
