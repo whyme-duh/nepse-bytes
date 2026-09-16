@@ -8,6 +8,7 @@ from rest_framework.renderers import JSONRenderer
 from rest_framework.parsers import JSONParser
 from rest_framework.views import APIView
 from rest_framework.response import Response
+from datetime import timedelta
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
 
 class StandardResultsPagination(PageNumberPagination):
@@ -68,7 +69,6 @@ class FeaturedNepseByteView(APIView):
         serializer = NewsArticleSerializer(featured_articles, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
-
 class NewsFeedListView(generics.ListAPIView):
     serializer_class = NewsArticleSerializer
     pagination_class = StandardResultsPagination
@@ -78,7 +78,7 @@ class NewsFeedListView(generics.ListAPIView):
     # this is for the documentation of API
     @extend_schema(
         summary="Retrieve paginated news feed",
-        description="Returns bite-sized AI summarized news cards, newest first.",
+        description="Returns bite-sized AI summarized news cards from the last 2 months (60 days), newest first.",
         parameters=[
             OpenApiParameter(
                 name='category',
@@ -94,6 +94,13 @@ class NewsFeedListView(generics.ListAPIView):
                 description='Filter by impact level (HIGH, MEDIUM, LOW)',
                 required=False
             ),
+            OpenApiParameter(
+                name='include_archived',
+                type=OpenApiTypes.BOOL,
+                location=OpenApiParameter.QUERY,
+                description='Set to true to include news older than 2 months (defaults to false)',
+                required=False
+            ),
         ]
     )
 
@@ -101,12 +108,26 @@ class NewsFeedListView(generics.ListAPIView):
         return super().get(request, *args, **kwargs)
 
     def get_queryset(self):
-        self.queryset = NewsArticle.objects.all().order_by('-published_date')
+        # 1. Base queryset
+        queryset = NewsArticle.objects.all()
+        
+        # 2. Extract query parameters
         category = self.request.query_params.get('category', None)
-        impact = self.request.query_params.get('impact_level', None)
-        if category:
-            self.queryset = self.queryset.filter(category=category.upper())
-        if impact:
-            self.queryset = self.queryset.filter(impact_level=impact.upper())
+        impact = self.request.query_params.get('impact', None) # Fixed to match OpenAPI schema name
+        include_archived = self.request.query_params.get('include_archived', 'false').lower() == 'true'
 
-        return self.queryset
+        # 3. Apply 60-day rolling window filter by default
+        if not include_archived:
+            two_months_ago = timezone.now() - timedelta(days=60)
+            queryset = queryset.filter(published_date__gte=two_months_ago)
+
+        # 4. Apply category filter (and handle frontend sending 'ALL')
+        if category and category.upper() != 'ALL':
+            queryset = queryset.filter(category=category.upper())
+            
+        # 5. Apply impact filter
+        if impact:
+            queryset = queryset.filter(impact_level=impact.upper())
+
+        # 6. Return ordered queryset
+        return queryset.order_by('-published_date')
