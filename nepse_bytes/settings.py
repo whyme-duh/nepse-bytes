@@ -143,9 +143,16 @@ CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'Asia/Kathmandu'
 
 CELERY_BEAT_SCHEDULE = {
-    'fetch-nepse-news-every-hour': {
-        'task': 'news_feed.tasks.fetch_and_summarize_news',
-        'schedule': crontab(minute=0),  # Runs at the start of every hour
+    # One source per tick, round-robin, so cards trickle in all hour instead of
+    # every portal landing at once on the hour. Keep the interval in step with
+    # news_feed.tasks.CRAWL_INTERVAL_MINUTES.
+    'dispatch-nepse-crawls': {
+        'task': 'news_feed.tasks.dispatch_news_crawls',
+        'schedule': crontab(minute='*/8'),
+    },
+    'sync-listed-companies': {
+        'task': 'news_feed.tasks.sync_listed_companies',
+        'schedule': crontab(hour=5, minute=20),
     },
 }
 
@@ -154,7 +161,7 @@ CACHES = {
         "BACKEND": "django_redis.cache.RedisCache",
         'LOCATION': os.getenv('REDIS_URL', 'redis://127.0.0.1:6379') + '/1',
         "OPTIONS": {
-            "CLINET_CLASS": "django_redis.client.DefaultClient",
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
         }
     }
 }
@@ -164,7 +171,7 @@ CACHES = {
 
 LANGUAGE_CODE = 'en-us'
 
-TIME_ZONE = 'UTC'
+TIME_ZONE = 'Asia/Kathmandu'
 
 USE_I18N = True
 

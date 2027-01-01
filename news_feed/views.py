@@ -21,6 +21,7 @@ class FeaturedNepseByteView(APIView):
     Retrieves ALL of today's HIGH impact articles to feature in the Hero section,
     allowing the list to accumulate throughout the day.
     """
+    # renderer_classes = [JSONRenderer]
     
     @extend_schema(
         summary="Retrieve daily featured bytes",
@@ -41,7 +42,7 @@ class FeaturedNepseByteView(APIView):
         
         # 1. Get today's date
         today = timezone.localtime().date()
-        daily_queryset = NewsArticle.objects.filter(published_date__date=today)
+        daily_queryset = NewsArticle.objects.filter(published_date__date=today).prefetch_related('companies')
         
         if category and category.upper() != 'ALL':
             daily_queryset = daily_queryset.filter(category=category.upper())
@@ -61,7 +62,7 @@ class FeaturedNepseByteView(APIView):
         # 4. Ultimate Fallback: If the day just started (e.g., 6:00 AM) and there is 
         # absolutely zero news today, grab a few past HIGH impact articles.
         if not featured_articles:
-            fallback_qs = NewsArticle.objects.filter(impact_level='HIGH').order_by('-published_date')
+            fallback_qs = NewsArticle.objects.filter(impact_level='HIGH').prefetch_related('companies').order_by('-published_date')
             if category and category.upper() != 'ALL':
                 fallback_qs = fallback_qs.filter(category=category.upper())
             featured_articles = list(fallback_qs[:5])
@@ -95,6 +96,13 @@ class NewsFeedListView(generics.ListAPIView):
                 required=False
             ),
             OpenApiParameter(
+                name='symbol',
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                description='Filter by NEPSE symbol (e.g., NABIL)',
+                required=False
+            ),
+            OpenApiParameter(
                 name='include_archived',
                 type=OpenApiTypes.BOOL,
                 location=OpenApiParameter.QUERY,
@@ -109,7 +117,7 @@ class NewsFeedListView(generics.ListAPIView):
 
     def get_queryset(self):
         # 1. Base queryset
-        queryset = NewsArticle.objects.all()
+        queryset = NewsArticle.objects.prefetch_related('companies')
         
         # 2. Extract query parameters
         category = self.request.query_params.get('category', None)
@@ -129,5 +137,10 @@ class NewsFeedListView(generics.ListAPIView):
         if impact:
             queryset = queryset.filter(impact_level=impact.upper())
 
-        # 6. Return ordered queryset
+        # 6. Apply company filter
+        symbol = self.request.query_params.get('symbol', None)
+        if symbol:
+            queryset = queryset.filter(companies__symbol=symbol.upper())
+
+        # 7. Return ordered queryset
         return queryset.order_by('-published_date')
