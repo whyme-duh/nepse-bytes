@@ -1,10 +1,12 @@
 import logging
 import os
 import re
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 from dateutil import parser as date_parser
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
+import httpx
 from bs4 import BeautifulSoup
 from celery import shared_task
 from django.db import transaction
@@ -23,7 +25,13 @@ from google.genai.errors import APIError
 logger = logging.getLogger(__name__)
 
 # Initialize official Google GenAI Client
-client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+# Without a timeout, a slow reply can hold a worker for minutes. An article that
+# times out is not saved, so a later crawl picks it up again.
+GEMINI_TIMEOUT_SECONDS = 60
+client = genai.Client(
+    api_key=os.environ.get("GEMINI_API_KEY"),
+    http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_SECONDS * 1000),
+)
 
 HEADERS = {
     'User-Agent': (
@@ -32,6 +40,11 @@ HEADERS = {
     )
 }
 
+# Portals pin old stories at the top of the page, so look past the first few
+# links, but summarize only a few new ones per visit to spread out the quota.
+LINKS_PER_PAGE = 20
+MAX_SUMMARIES_PER_CRAWL = 5
+
 # Duplicate detection
 LOOKBACK_HOURS = 36
 TOKEN_OVERLAP_THRESHOLD = 0.55
@@ -39,9 +52,12 @@ TOKEN_OVERLAP_THRESHOLD = 0.55
 # same company plus the same event is the same story however it is worded.
 ONE_OFF_EVENTS = {"EARNINGS", "DIVIDEND", "RIGHT_SHARE", "BOOK_CLOSURE", "AGM"}
 
-# Daily Gemini Request Limits
-DAILY_FREE_LIMIT=1400  #actual is 1500
-CIRCUIT_BREAKER_KEY="gemini_circuit_breaker_active"
+# Tried in order: each model has its own free quota, so when one runs out the
+# next takes over. This is for the testing phase; with billing on, keep only the
+# first one.
+GEMINI_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+MODEL_PAUSE_PREFIX = "gemini_paused_"
+OVERLOAD_PAUSE_SECONDS = 60 * 10
 
 # Crawl rotation: one source per tick, so the feed gains cards continuously
 # instead of dumping every portal at the top of the hour. Must stay in step
@@ -99,30 +115,57 @@ TARGET_SOURCES = [
 SOURCES_BY_NAME = {source["name"]: source for source in TARGET_SOURCES}
 
 
-def is_circuit_breaker_tripped() -> bool:
-    """Chceks if the Gemini API has hit the limit or not"""
-    return bool(cache.get(CIRCUIT_BREAKER_KEY))
+class AllModelsPaused(Exception):
+    """No Gemini model can take a request right now."""
 
-def record_gemini_call():
-    """Tracks daily requests count in Redis with auto-expiry at end of day"""
-    today= date.today().isoformat()
-    daily_key= f"gemini_daily_calls_{today}"
 
-    # increament counter, creates key if it does not exist
-    try:
-        count=cache.incr(daily_key)
-    except ValueError:
-        cache.set(daily_key, 1, timeout=86400)
-        count=1
+def pause_model(model: str, reason: str, seconds: int):
+    logger.warning(f"Pausing {model} for {seconds}s: {reason}")
+    cache.set(f"{MODEL_PAUSE_PREFIX}{model}", reason, timeout=seconds)
 
-    if count>= DAILY_FREE_LIMIT:
-        logger.warning(f"Daily Gemini API hit reached {count}/{DAILY_FREE_LIMIT}")
-        cache.set(CIRCUIT_BREAKER_KEY, "DAILY_LIMIT_EXCEEDED", timeout=60*60*6)
 
-def trip_circuit_breaker(reason="429_QUOTA_EXHAUSTED", pause_seconds=3600):
-    """Activate the pause lock in Redis to stop all Celery works like LLM calls"""
-    logger.error(f"Stopping Celery: {reason} and pausing for {pause_seconds}s")
-    cache.set(CIRCUIT_BREAKER_KEY, reason, timeout=pause_seconds)
+def available_models() -> list[str]:
+    return [m for m in GEMINI_MODELS if not cache.get(f"{MODEL_PAUSE_PREFIX}{m}")]
+
+
+def seconds_until_quota_reset() -> int:
+    """Google resets daily quotas at midnight Pacific time."""
+    now = timezone.now().astimezone(ZoneInfo("America/Los_Angeles"))
+    midnight = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    # Subtract in UTC, or the result is an hour off when the clocks change.
+    return int(midnight.timestamp() - now.timestamp()) + 60
+
+
+def generate_card(prompt: str) -> tuple["ArticleCard", str]:
+    """Asks the first available model and returns (card, model name)."""
+    for model in available_models():
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=ArticleCard,
+                    temperature=0.2,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
+                )
+            )
+        except APIError as e:
+            if e.code == 429 and "PerDay" in str(e.details):
+                pause_model(model, "daily quota used up", seconds_until_quota_reset())
+            elif e.code == 429:
+                pause_model(model, "too many requests per minute", 90)
+            elif e.code == 404 or e.code >= 500:
+                pause_model(model, f"unavailable ({e.code})", OVERLOAD_PAUSE_SECONDS)
+            else:
+                raise  # our request is at fault, so another model would refuse it too
+        except httpx.TransportError as e:
+            pause_model(model, f"no reply ({type(e).__name__})", OVERLOAD_PAUSE_SECONDS)
+        else:
+            return ArticleCard.model_validate_json(response.text), model
+
+    raise AllModelsPaused()
+
 
 def clean_text_tokens(text: str) -> set[str]:
     """Cleans punctuation, lowercases, and returns a set of meaningful tokens."""
@@ -185,7 +228,7 @@ def find_existing_duplicate_story(
     return None
 
 
-def extract_target_urls(source_info: dict, max_links: int = 5) -> list[str]:
+def extract_target_urls(source_info: dict, max_links: int = LINKS_PER_PAGE) -> list[str]:
     """Extracts and normalizes absolute URLs across all portal structures."""
     urls = []
     pattern = source_info.get("regex", "")
@@ -281,7 +324,11 @@ def extract_article_content(article_url: str) -> tuple[str, str, datetime | None
         art = Article(article_url, headers=HEADERS)
         art.download()
         art.parse()
-        title = art.title.strip() if art.title else ""
+        # newspaper3k sometimes returns a related story's headline. The title the
+        # page gives for sharing is the right one.
+        og_title = art.meta_data["og"].get("title")
+        title = og_title if isinstance(og_title, str) else art.title
+        title = title.strip() if title else ""
         text = art.text.strip() if art.text else ""
         publish_date = normalize_publish_date(art.publish_date)
     except Exception as e:
@@ -316,6 +363,12 @@ def extract_article_content(article_url: str) -> tuple[str, str, datetime | None
         except Exception as e:
             logger.error(f"BS4 fallback failed on {article_url}: {str(e)}")
 
+    # ShareSansar ends its URLs with the real date, but some of its pages carry a
+    # fixed 2016 date in their meta tags. That would hide today's news.
+    url_date = re.search(r"-(20\d\d-\d\d-\d\d)/?$", article_url)
+    if url_date:
+        publish_date = normalize_publish_date(url_date.group(1)) or publish_date
+
     return title, text, publish_date
 
 
@@ -342,8 +395,8 @@ class ArticleCard(BaseModel):
     symbols: list[str]
 
 
-def summarize_article(title: str, raw_text: str, companies: list[Company]) -> ArticleCard:
-    """Turns a Nepali or English article into a validated English card."""
+def summarize_article(title: str, raw_text: str, companies: list[Company]) -> tuple[ArticleCard, str]:
+    """Turns an article into a validated card in both languages, with the model that wrote it."""
     company_list = "\n".join(f"{c.symbol} = {c.name}" for c in companies)
     event_list = "\n".join(f"{key} = {label}" for key, label in NewsArticle.EVENT_CHOICES)
     prompt = f"""
@@ -356,6 +409,8 @@ def summarize_article(title: str, raw_text: str, companies: list[Company]) -> Ar
     Event types:
     {event_list}
 
+    State only what the article says. Do not add causes, investor mood or outlook of your own.
+
     Return JSON with:
     - headline_en: The headline in English, under 150 characters. Keep company names and figures.
     - summary_60_words: 50-60 word English summary explaining what happened and why it matters.
@@ -365,6 +420,7 @@ def summarize_article(title: str, raw_text: str, companies: list[Company]) -> Ar
       Write natural Nepali for Nepali investors, from the article itself, not word for word from the English.
       Use the terms they know, such as हकप्रद सेयर, बोनस सेयर, नगद लाभांश, बुक क्लोज and खुद नाफा.
       Give amounts in लाख, करोड and अर्ब, and write all digits as 0-9.
+      These Nepali words belong only in the Nepali texts. In English write lakh, crore and billion (1 अर्ब = 1 billion).
     - impact_level: HIGH | MEDIUM | LOW
     - event_type: The one event type the article is mainly about.
     - symbols: Symbols from the list above for the companies the article is mainly about.
@@ -374,18 +430,7 @@ def summarize_article(title: str, raw_text: str, companies: list[Company]) -> Ar
     Article Headline: {title}
     Article Body: {raw_text[:3000]}
     """
-    record_gemini_call()
-    response = client.models.generate_content(
-        model="gemini-3.6-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ArticleCard,
-            temperature=0.2,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True)
-        )
-    )
-    return ArticleCard.model_validate_json(response.text)
+    return generate_card(prompt)
 
 
 def crawl_source(source: dict) -> tuple[int, int, bool]:
@@ -403,14 +448,12 @@ def crawl_source(source: dict) -> tuple[int, int, bool]:
     if not companies:
         logger.warning("No companies loaded, so nothing can be tagged. Run: manage.py sync_companies")
 
-    article_urls = extract_target_urls(source, max_links=5)
+    article_urls = extract_target_urls(source)
     logger.info(f"Found {len(article_urls)} potential link(s) for {source['name']}")
 
+    summaries = 0
     for article_url in article_urls:
-        # check breaker befor each article
-        if is_circuit_breaker_tripped():
-            logger.warning("Quota reached. Aborting tasks!")
-            aborted = True
+        if summaries >= MAX_SUMMARIES_PER_CRAWL:
             break
 
         # Merged URLs count as seen too, or every crawl would pay to summarize them again.
@@ -426,7 +469,8 @@ def crawl_source(source: dict) -> tuple[int, int, bool]:
                 logger.warning(f"Skipping {article_url} (insufficient content: {len(raw_text)} chars)")
                 continue
 
-            card = summarize_article(title, raw_text, list(companies.values()))
+            summaries += 1
+            card, model = summarize_article(title, raw_text, list(companies.values()))
             headline = card.headline_en[:200]
             # Only symbols that really exist: the model can invent plausible ones.
             symbols = {s.strip().upper() for s in card.symbols} & companies.keys()
@@ -456,21 +500,19 @@ def crawl_source(source: dict) -> tuple[int, int, bool]:
                     key_takeaway_ne=card.key_takeaway_ne.translate(NEPALI_DIGITS)[:300],
                     impact_level=card.impact_level,
                     event_type=card.event_type,
+                    summarized_by=model,
                     # No date on the page means we can only vouch for "now".
                     published_date=publish_date or timezone.now(),
                     related_sources=[]
                 )
                 article.companies.set([companies[s] for s in symbols])
             new_articles_saved += 1
-            logger.info(f"Successfully saved story from {source['name']}: '{headline}'")
+            logger.info(f"Successfully saved story from {source['name']} ({model}): '{headline}'")
 
-        except APIError as e:
-            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                trip_circuit_breaker(reason="429_RESOURCE_EXHAUSTED", pause_seconds=3600)
-                aborted = True
-                break
-            logger.error(f"Gemini API error on {article_url}: {str(e)}")
-            continue
+        except AllModelsPaused:
+            logger.warning("Every Gemini model is paused. Aborting tasks!")
+            aborted = True
+            break
 
         except Exception as e:
             logger.error(f"Error processing {article_url}: {str(e)}")
@@ -486,9 +528,8 @@ def fetch_source_news(self, source_name: str):
     stalls only its own slot instead of blocking the whole rotation.
     """
     # early exit if the quota/limit reached
-    if is_circuit_breaker_tripped():
-        reason = cache.get(CIRCUIT_BREAKER_KEY)
-        logger.warning(f"Celery task aborted early: Gemini circuit breaker is on: {reason}")
+    if not available_models():
+        logger.warning("Celery task aborted early: every Gemini model is paused")
         return "Task skipped: Gemini API limit reached!"
 
     source = SOURCES_BY_NAME.get(source_name)
@@ -519,9 +560,8 @@ def dispatch_news_crawls(self):
     The slot comes from the clock rather than a stored counter, so a beat or
     worker restart cannot desync or replay the rotation.
     """
-    if is_circuit_breaker_tripped():
-        reason = cache.get(CIRCUIT_BREAKER_KEY)
-        logger.warning(f"Dispatch skipped: Gemini circuit breaker is on: {reason}")
+    if not available_models():
+        logger.warning("Dispatch skipped: every Gemini model is paused")
         return "Dispatch skipped: Gemini API limit reached!"
 
     slot = int(timezone.now().timestamp() // (CRAWL_INTERVAL_MINUTES * 60))
@@ -539,9 +579,8 @@ def fetch_and_summarize_news(self):
     """
 
     # early exit if the quota/limit reached
-    if is_circuit_breaker_tripped():
-        reason=cache.get(CIRCUIT_BREAKER_KEY)
-        logger.warning(f"Celery task aborted early: Gemini circuit breaker is on: {reason}")
+    if not available_models():
+        logger.warning("Celery task aborted early: every Gemini model is paused")
         return "Task skipped: Gemini API limit reached!"
 
     new_articles_saved = 0

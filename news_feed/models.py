@@ -56,6 +56,7 @@ class NewsArticle(models.Model):
     impact_level = models.CharField(max_length=10, choices=IMPACT_CHOICES)
     event_type = models.CharField(max_length=20, choices=EVENT_CHOICES, default='OTHER')
     companies = models.ManyToManyField(Company, related_name='articles', blank=True)
+    summarized_by = models.CharField(max_length=50, blank=True, default='', help_text='Gemini model')
     # When the publisher released the story (falls back to scrape time if the
     # portal exposes no date). Drives feed ordering and the rolling windows.
     published_date = models.DateTimeField()

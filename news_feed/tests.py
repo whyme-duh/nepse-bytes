@@ -3,13 +3,14 @@ from datetime import datetime, timedelta, timezone as dt_timezone
 from unittest import mock
 from django.core.cache import cache
 from django.test import TestCase, override_settings
+from google.genai.errors import APIError
+import httpx
 from rest_framework.test import APIClient
 from django.utils import timezone
 from .companies import fetch_sector, sync_companies
 from .models import Company, NewsArticle
 from . import tasks
 from .tasks import (
-    CIRCUIT_BREAKER_KEY,
     CRAWL_INTERVAL_MINUTES,
     CRAWL_LOCK_PREFIX,
     TARGET_SOURCES,
@@ -17,6 +18,7 @@ from .tasks import (
     calculate_token_overlap,
     clean_text_tokens,
     crawl_source,
+    extract_article_content,
     dispatch_news_crawls,
     fetch_source_news,
     find_existing_duplicate_story,
@@ -26,6 +28,11 @@ from .tasks import (
 LOCMEM_CACHE = {
     "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
 }
+
+def pause_all_models():
+    for model in tasks.GEMINI_MODELS:
+        tasks.pause_model(model, "test", 60)
+
 
 class NepseBytesCoreTests(TestCase):
     def setUp(self):
@@ -156,8 +163,8 @@ class CrawlRotationTests(TestCase):
             self._dispatch_at(42).call_args.args[0],
         )
 
-    def test_dispatch_skipped_while_circuit_breaker_tripped(self):
-        cache.set(CIRCUIT_BREAKER_KEY, "DAILY_LIMIT_EXCEEDED", timeout=60)
+    def test_dispatch_skipped_while_every_model_is_paused(self):
+        pause_all_models()
         with mock.patch.object(fetch_source_news, "delay") as delay:
             result = dispatch_news_crawls()
         delay.assert_not_called()
@@ -201,8 +208,8 @@ class CrawlRotationTests(TestCase):
         crawl.assert_not_called()
         self.assertIn("Unknown source", result)
 
-    def test_per_source_task_skipped_while_circuit_breaker_tripped(self):
-        cache.set(CIRCUIT_BREAKER_KEY, "429_RESOURCE_EXHAUSTED", timeout=60)
+    def test_per_source_task_skipped_while_every_model_is_paused(self):
+        pause_all_models()
         with mock.patch.object(tasks, "crawl_source") as crawl:
             result = fetch_source_news(TARGET_SOURCES[0]["name"])
         crawl.assert_not_called()
@@ -296,6 +303,7 @@ class CrawlSourceTests(TestCase):
         self.crawl("https://a.com/1", symbols=["nabil", "MADEUP"])
         article = NewsArticle.objects.get()
         self.assertEqual(article.headline, "Nabil Bank publishes Q1 report")
+        self.assertEqual(article.summarized_by, tasks.GEMINI_MODELS[0])
         self.assertEqual([c.symbol for c in article.companies.all()], ["NABIL"])
 
     def test_nepali_version_is_saved_and_served_with_western_digits(self):
@@ -314,6 +322,48 @@ class CrawlSourceTests(TestCase):
         self.crawl("https://a.com/1", category="SPORTS")
         self.assertFalse(NewsArticle.objects.exists())
 
+    def crawl_page(self, urls, summarize):
+        with (
+            mock.patch.object(tasks, "extract_target_urls", return_value=urls),
+            mock.patch.object(tasks, "extract_article_content", return_value=("Title", "x" * 200, None)),
+            mock.patch.object(tasks, "summarize_article", side_effect=summarize) as summarize_mock,
+        ):
+            crawl_source({"name": "ShareSansar", "url": "https://example.com"})
+        return summarize_mock.call_count
+
+    def test_pinned_old_stories_do_not_block_new_ones(self):
+        pinned = [f"https://a.com/pinned-{n}" for n in range(5)]
+        for url in pinned:
+            make_article("Pinned", original_url=url)
+        self.crawl_page(pinned + ["https://a.com/new"], lambda *args: (tasks.ArticleCard(
+            headline_en="Fresh story", summary_60_words="Summary", category="NEPSE", key_takeaway="",
+            headline_ne="", summary_ne="", key_takeaway_ne="", impact_level="LOW", event_type="OTHER", symbols=[],
+        ), "some-model"))
+        self.assertTrue(NewsArticle.objects.filter(original_url="https://a.com/new").exists())
+
+    def test_failed_summaries_count_towards_the_limit(self):
+        # Otherwise a Gemini outage would spend the whole quota on one page.
+        urls = [f"https://a.com/{n}" for n in range(12)]
+        self.assertEqual(self.crawl_page(urls, TimeoutError("slow")), tasks.MAX_SUMMARIES_PER_CRAWL)
+        self.assertFalse(NewsArticle.objects.exists())
+
+    def test_sharing_title_beats_the_library_guess(self):
+        for og, expected in (({"title": "Right story"}, "Right story"), ({}, "Library guess")):
+            article = mock.Mock(title="Library guess", text="x" * 200, publish_date=timezone.now(), meta_data={"og": og})
+            with mock.patch.object(tasks, "Article", return_value=article):
+                self.assertEqual(extract_article_content("https://a.com/1")[0], expected)
+
+    def test_url_date_beats_a_wrong_meta_date(self):
+        html = '<meta property="article:published_time" content="2016-12-15T05:55:55-05:00"><h1>NEPSE falls</h1>'
+        with (
+            mock.patch.object(tasks, "Article", side_effect=RuntimeError("offline")),
+            mock.patch.object(tasks.requests, "get", return_value=mock.Mock(status_code=200, text=html)),
+        ):
+            _, _, published = extract_article_content("https://www.sharesansar.com/newsdetail/nepse-falls-2026-12-31")
+            self.assertEqual(timezone.localtime(published).date().isoformat(), "2026-12-31")
+            _, _, published = extract_article_content("https://www.sharesansar.com/newsdetail/nepse-falls")
+            self.assertEqual(published.year, 2016)
+
     def test_merged_url_is_not_summarized_again(self):
         self.crawl("https://a.com/1")
         result, calls = self.crawl("https://b.com/1", "Bizmandu", headline_en="Nabil earns more")
@@ -322,6 +372,65 @@ class CrawlSourceTests(TestCase):
 
         result, calls = self.crawl("https://b.com/1", "Bizmandu")
         self.assertEqual((result, calls), ((0, 0, False), 0))
+
+
+@override_settings(CACHES=LOCMEM_CACHE)
+class ModelSwitchingTests(TestCase):
+    CARD = json.dumps({
+        "headline_en": "H", "summary_60_words": "S", "category": "NEPSE", "key_takeaway": "", "headline_ne": "",
+        "summary_ne": "", "key_takeaway_ne": "", "impact_level": "LOW", "event_type": "OTHER", "symbols": [],
+    })
+
+    def setUp(self):
+        cache.clear()
+        self.first, self.second, self.third = tasks.GEMINI_MODELS
+
+    def generate(self, **failures):
+        """Runs one request; failures maps 'first'/'second'/'third' to the error that model raises."""
+        errors = {getattr(self, name): error for name, error in failures.items()}
+        self.asked = []
+
+        def reply(model, **kwargs):
+            self.asked.append(model)
+            if model in errors:
+                raise errors[model]
+            return mock.Mock(text=self.CARD)
+
+        with mock.patch.object(tasks, "client") as client:
+            client.models.generate_content.side_effect = reply
+            return tasks.generate_card("prompt")[1]
+
+    def quota_error(self, quota_id):
+        return APIError(429, {"error": {"code": 429, "message": "quota", "details": [{"violations": [{"quotaId": quota_id}]}]}})
+
+    def test_daily_limit_moves_to_the_next_model_until_the_reset(self):
+        with mock.patch.object(tasks, "pause_model", wraps=tasks.pause_model) as pause:
+            self.assertEqual(self.generate(first=self.quota_error("GenerateRequestsPerDayPerProjectPerModel-FreeTier")), self.second)
+        self.assertGreater(pause.call_args.args[2], 0)
+        self.assertEqual(self.generate(), self.second)
+        self.assertEqual(self.asked, [self.second])  # the used-up model is not asked again
+
+    def test_quota_reset_is_midnight_pacific(self):
+        # 17:30 in Kathmandu is 03:45 in Los Angeles, 20 hours 15 minutes before midnight.
+        moment = datetime(2027, 1, 2, 11, 45, tzinfo=dt_timezone.utc)
+        with mock.patch.object(tasks.timezone, "now", return_value=moment):
+            self.assertEqual(tasks.seconds_until_quota_reset(), 20 * 3600 + 15 * 60 + 60)
+
+    def test_overloaded_and_silent_models_are_skipped(self):
+        busy = APIError(503, {"error": {"code": 503, "message": "busy"}})
+        self.assertEqual(self.generate(first=busy, second=httpx.ReadTimeout("slow")), self.third)
+
+    def test_all_models_down_stops_the_crawl(self):
+        busy = APIError(503, {"error": {"code": 503, "message": "busy"}})
+        with self.assertRaises(tasks.AllModelsPaused):
+            self.generate(first=busy, second=busy, third=busy)
+        self.assertEqual(tasks.available_models(), [])
+
+    def test_a_bad_request_is_not_sent_to_every_model(self):
+        with self.assertRaises(APIError):
+            self.generate(first=APIError(400, {"error": {"code": 400, "message": "bad"}}))
+        self.assertEqual(self.asked, [self.first])
+        self.assertEqual(len(tasks.available_models()), 3)
 
 
 class CompanyTests(TestCase):
